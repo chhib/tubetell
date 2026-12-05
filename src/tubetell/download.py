@@ -25,7 +25,9 @@ YOUTUBE_HOSTS = ("youtube.com", "youtu.be", "youtube-nocookie.com")
 # only costs download time. X serves HLS in small fragments, which yt-dlp pulls
 # one at a time unless told otherwise — an hour at 1080p took nine minutes.
 FORMAT = "bv*[height<=720]+ba/b[height<=720]/bv*+ba/b"
+SORT = "res:720,vcodec:h264"
 CONCURRENT_FRAGMENTS = "8"
+MAX_HEIGHT = 720
 
 
 def is_downloadable(source: str) -> bool:
@@ -48,6 +50,78 @@ def _cached(d: Path) -> Path | None:
         if p.suffix not in (".json", ".part", ".ytdl") and ".part" not in p.name:
             return p
     return None
+
+
+def _codecs(path: Path) -> dict[str, str]:
+    """Codec of the first video and audio stream via ffprobe.
+
+    Cover art (an attached picture) is not video. Raises when ffprobe is missing
+    or fails: passing the file on unchecked is the bug this module exists to fix.
+    """
+    cmd = [
+        "ffprobe", "-v", "error", "-of", "json",
+        "-show_entries", "stream=codec_type,codec_name:stream_disposition=attached_pic",
+        str(path),
+    ]
+    try:
+        result = subprocess.run(cmd, capture_output=True, text=True)
+    except FileNotFoundError:
+        raise TubetellError(
+            "tubetell can't check the download's video codec without ffprobe, and "
+            "Gemini misreads AV1/VP9 video. Install ffmpeg (brew install ffmpeg)."
+        ) from None
+    try:
+        if result.returncode != 0:
+            raise ValueError(result.stderr)
+        streams = json.loads(result.stdout).get("streams") or []
+    except ValueError:
+        detail = (result.stderr or "").strip()[:500]
+        raise TubetellError(f"ffprobe could not read {path.name}:\n{detail}") from None
+    codecs: dict[str, str] = {}
+    for s in streams:
+        if (s.get("disposition") or {}).get("attached_pic"):
+            continue
+        codecs.setdefault(s.get("codec_type"), s.get("codec_name"))
+    return codecs
+
+
+def _ensure_h264(path: Path) -> Path:
+    """Gemini misreads AV1 and VP9 video and answers by invention, so hand on H.264.
+
+    A file that is already H.264 (or has no video) passes through. Otherwise it is
+    transcoded once and replaces the original in the cache.
+    """
+    codecs = _codecs(path)
+    video = codecs.get("video")
+    if video is None or video == "h264":
+        return path
+    print(f"transcoding {video} to h264...", file=sys.stderr)
+    tmp = path.parent / "h264-tmp.mp4"
+    cmd = [
+        "ffmpeg", "-v", "error", "-y", "-i", str(path),
+        "-vf", f"scale=-2:'min({MAX_HEIGHT},trunc(ih/2)*2)'",
+        "-c:v", "libx264", "-preset", "veryfast", "-crf", "26", "-pix_fmt", "yuv420p",
+        "-c:a", "copy" if codecs.get("audio") == "aac" else "aac",
+        "-movflags", "+faststart", str(tmp),
+    ]
+    try:
+        result = subprocess.run(cmd, capture_output=True, text=True)
+    except FileNotFoundError:
+        raise TubetellError(
+            f"The download is {video} video, which Gemini can't read, and converting it "
+            "to H.264 needs ffmpeg. Install it (brew install ffmpeg)."
+        ) from None
+    if result.returncode != 0:
+        tmp.unlink(missing_ok=True)
+        raise TubetellError(
+            f"The download is {video} video, which Gemini can't read, and ffmpeg could "
+            f"not convert it to H.264:\n{result.stderr.strip()[:500]}"
+        )
+    final = path.with_suffix(".mp4")
+    tmp.replace(final)
+    if path != final:
+        path.unlink()
+    return final
 
 
 def _description(d: Path) -> str | None:
@@ -75,7 +149,7 @@ def fetch(url: str) -> tuple[Path, str | None]:
         print(f"downloading {url} with yt-dlp...", file=sys.stderr)
         cmd = [
             "yt-dlp", "--quiet", "--no-warnings", "--no-playlist",
-            "-f", FORMAT, "--merge-output-format", "mp4",
+            "-f", FORMAT, "-S", SORT, "--merge-output-format", "mp4",
             "--concurrent-fragments", CONCURRENT_FRAGMENTS,
             "--write-info-json", "-o", str(d / "video.%(ext)s"), url,
         ]
@@ -86,4 +160,4 @@ def fetch(url: str) -> tuple[Path, str | None]:
                 f"yt-dlp could not download {url}:\n{result.stderr.strip()[:500]}"
             )
         print(f"downloaded: {path} ({path.stat().st_size / 1024 / 1024:.0f} MiB)", file=sys.stderr)
-    return path, _description(d)
+    return _ensure_h264(path), _description(d)
